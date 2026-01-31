@@ -1,22 +1,27 @@
-# Core Auth Snippets
+# Caddy OAuth2 Proxy Authentication Template
+# Works with Docker Compose stack - uses Docker service names for routing
+
+# ============================================================================
+# CORE AUTH SNIPPETS
+# ============================================================================
 
 (auth_error_handler) {
 	handle_errors {
 		@unauthenticated expression `{http.error.status_code} == 401`
-		redir @unauthenticated https://{oauth_proxy_host}/oauth2/sign_in?rd=https://{host}{uri} 302
+		redir @unauthenticated https://oauth.{$DOMAIN}/oauth2/sign_in?rd=https://{host}{uri} 302
 		respond "Service is currently unavailable. Please try again later." 503
 	}
 }
 
 (auth_cookie_check) {
 	@noauth not header Cookie *_oauth2_proxy=*
-	redir @noauth https://{oauth_proxy_host}/oauth2/sign_in?rd=https://{host}{uri} 302
+	redir @noauth https://oauth.{$DOMAIN}/oauth2/sign_in?rd=https://{host}{uri} 302
 }
 
 (auth_forward) {
-	forward_auth {oauth_proxy_host:port} {
+	forward_auth oauth2-proxy:4180 {
 		uri /oauth2/auth
-		copy_headers X-Auth-Request-Groups
+		copy_headers X-Auth-Request-Groups X-Auth-Request-User X-Auth-Request-Email
 		header_up X-Auth-Request-Redirect https://{host}{uri}
 	}
 }
@@ -37,53 +42,79 @@
 	}
 }
 
-# OAuth2 Proxy Itself (Unauthenticated, as it's the auth entrypoint)
-{oauth_proxy_domain} {
-	reverse_proxy {oauth_proxy_internal_url}  # e.g., http://localhost:4180
+# ============================================================================
+# OAUTH2 PROXY ENDPOINT
+# ============================================================================
+# This site handles the OAuth2 flow - must be accessible without auth
+
+oauth.{$DOMAIN} {
+	reverse_proxy oauth2-proxy:4180
 	import simple_error_handler
 }
 
-# Example: Protected Site for "infra" Group
-infra-example.{your_domain} {
+# ============================================================================
+# OIDC PROVIDER (Pocket ID)
+# ============================================================================
+# If using external OIDC provider, remove this block
+
+auth.{$DOMAIN} {
+	reverse_proxy pocket-id:80
+	import simple_error_handler
+}
+
+# ============================================================================
+# EXAMPLE: Protected App (Whoami) - Requires "users" group
+# ============================================================================
+
+app.{$DOMAIN} {
 	import auth_error_handler
 	import auth_cookie_check
 	import auth_forward
-	import auth_group_check infra
+	import auth_group_check users
 	handle @allowed {
-		reverse_proxy {protected_service_url}  # e.g., https://internal-service:8006
+		reverse_proxy whoami:80
 	}
-	import auth_deny_response infra
+	import auth_deny_response users
 	import simple_error_handler
 }
 
-# Example: Protected Site for "all_team" Group
-team-example.{your_domain} {
+# ============================================================================
+# EXAMPLE: Admin Panel - Requires "admin" group
+# ============================================================================
+
+admin.{$DOMAIN} {
 	import auth_error_handler
 	import auth_cookie_check
 	import auth_forward
-	import auth_group_check all_team
+	import auth_group_check admin
 	handle @allowed {
-		reverse_proxy {protected_service_url}  # e.g., http://internal-service:9182
+		reverse_proxy whoami:80 # Replace with your admin service
 	}
-	import auth_deny_response all_team
+	import auth_deny_response admin
 	import simple_error_handler
 }
 
-# Example: Protected Site with Custom Path Handling (e.g., Public FAQ with Auth Fallback)
-special-example.{your_domain} {
+# ============================================================================
+# EXAMPLE: Mixed Public/Protected Paths
+# ============================================================================
+
+api.{$DOMAIN} {
 	import auth_error_handler
 	route {
-		@public_path path /public/api/path  # Adjust to your public paths
-		handle @public_path {
-			reverse_proxy {public_service_url}  # Allow unauth access to specific paths
+		# Public endpoints - no auth required
+		@public path /health /ping /public/*
+		handle @public {
+			reverse_proxy whoami:80
 		}
+
+		# Protected endpoints - require "developers" group
 		import auth_cookie_check
 		import auth_forward
-		import auth_group_check restricted_group
+		import auth_group_check developers
 		handle @allowed {
-			reverse_proxy {protected_service_url}
+			reverse_proxy whoami:80 # Replace with your API service
 		}
-		import auth_deny_response restricted_group
+		import auth_deny_response developers
 	}
 	import simple_error_handler
 }

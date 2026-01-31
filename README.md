@@ -1,156 +1,180 @@
 # Caddy OAuth2 Proxy Authentication Template with Group Checks
 
-This repository provides a genericized Caddyfile template for implementing OAuth2 authentication using [OAuth2 Proxy](https://oauth2-proxy.github.io/oauth2-proxy/) as middleware and a self-hosted OIDC provider (e.g., [Pocket ID](https://pocket-id.org/) or similar for group claims). It's focused on the auth aspects, with reusable snippets for cookie checks, forward auth, group verification, and error handling.
+This repository provides a complete, working example for implementing OAuth2 authentication using [OAuth2 Proxy](https://oauth2-proxy.github.io/oauth2-proxy/) as middleware with Caddy reverse proxy. It includes group-based access control for role-based permissions.
 
-I built this after trial-and-error because good examples were scarce. Feel free to fork, adapt, and contribute!
+Built after trial-and-error because good examples were scarce. Fork, adapt, and contribute!
+
+## Quick Start
+
+### 1. Clone and Configure
+
+```bash
+git clone https://github.com/yourusername/caddy-oauth2-proxy-auth-template.git
+cd caddy-oauth2-proxy-auth-template
+
+# Copy environment template
+cp .env.example .env
+
+# Generate a cookie secret
+openssl rand -base64 32 | tr -- '+/' '-_'
+# Add the output to COOKIE_SECRET in .env
+```
+
+### 2. Configure Your OIDC Provider
+
+This template includes [Pocket ID](https://github.com/stonith404/pocket-id) as a self-hosted OIDC provider. You can also use Authentik, Keycloak, Auth0, or any OIDC-compliant provider.
+
+**Using included Pocket ID:**
+1. Start the stack: `docker compose up -d pocket-id`
+2. Visit `https://auth.yourdomain.com` and complete initial setup
+3. Create an OAuth2 client with:
+   - **Redirect URI:** `https://oauth.yourdomain.com/oauth2/callback`
+   - **Scopes:** `openid email profile groups`
+4. Copy the Client ID and Secret to your `.env` file
+
+**Using external OIDC provider:**
+1. Update environment variables in `docker-compose.yml` to point to your provider
+2. Remove the `pocket-id` service from `docker-compose.yml`
+3. Remove the `auth.{$DOMAIN}` block from `Caddyfile`
+
+### 3. Update Your Domain
+
+Edit `.env` and set your domain:
+```bash
+DOMAIN=yourdomain.com
+OIDC_CLIENT_ID=your-client-id-from-step-2
+OIDC_CLIENT_SECRET=your-client-secret-from-step-2
+COOKIE_SECRET=your-generated-secret
+```
+
+### 4. Start the Stack
+
+```bash
+docker compose up -d
+```
+
+### 5. Test Authentication
+
+1. Visit `https://app.yourdomain.com`
+2. You'll be redirected to sign in
+3. After authentication, you'll see the whoami service (shows request headers including your groups)
 
 ## Features
-- Redirects unauthenticated users to OAuth2 Proxy sign-in.
-- Forward auth to validate sessions and enrich with group headers.
-- Case-insensitive regex group checks for role-based access control.
-- Custom error handling and deny responses.
-- Examples for protected sites, including one with public path exceptions.
 
-## Prerequisites
-- Caddy v2.10.0
-- OAuth2 Proxy running and configured with your OIDC provider to pass groups via `X-Auth-Request-Groups` header.
-- Self-hosted OIDC provider that includes group claims in ID tokens.
+- **Complete Docker Compose stack** - Caddy, OAuth2 Proxy, Pocket ID, and example app
+- **Redirects unauthenticated users** to OAuth2 Proxy sign-in
+- **Forward auth** to validate sessions and enrich with group headers
+- **Case-insensitive regex group checks** for role-based access control
+- **Custom error handling** and deny responses
+- **Examples for protected sites**, including mixed public/protected paths
 
-## Genericized Caddyfile
-See the full [Caddyfile](./Caddyfile) in this repo. Here's a preview:
+## File Structure
+
+```
+caddy-oauth2-proxy-auth-template/
+├── README.md            # This file
+├── Caddyfile            # Caddy configuration with auth snippets
+├── docker-compose.yml   # Complete stack definition
+├── oauth2-proxy.cfg     # OAuth2 Proxy configuration
+├── .env.example         # Environment variables template
+└── LICENSE
+```
+
+## Configuration Reference
+
+### Environment Variables
+
+| Variable | Description | Example |
+|----------|-------------|---------|
+| `DOMAIN` | Base domain for all services | `example.com` |
+| `OIDC_CLIENT_ID` | OAuth2 client ID from your OIDC provider | `my-app-client` |
+| `OIDC_CLIENT_SECRET` | OAuth2 client secret | `secret-from-provider` |
+| `COOKIE_SECRET` | 32-byte base64 secret for cookies | `openssl rand -base64 32` |
+
+### Services and URLs
+
+With `DOMAIN=example.com`, the stack creates:
+
+| URL | Service | Purpose |
+|-----|---------|---------|
+| `https://oauth.example.com` | OAuth2 Proxy | Authentication endpoint |
+| `https://auth.example.com` | Pocket ID | OIDC provider (if using included) |
+| `https://app.example.com` | Whoami | Example protected app (requires "users" group) |
+| `https://admin.example.com` | Whoami | Example admin app (requires "admin" group) |
+| `https://api.example.com` | Whoami | Example with public + protected paths |
+
+## How It Works
+
+### Auth Flow Overview
+
+1. User requests a protected site (e.g., `https://app.example.com`)
+2. Caddy checks for OAuth2 cookie - if missing, redirect to sign-in
+3. Forward auth subrequest to OAuth2 Proxy for validation and group headers
+4. Verify groups with regex - if matched, proxy to upstream; else, deny with 403
+5. Handle errors gracefully (e.g., 401 redirects back to sign-in)
+
+### Caddyfile Snippets Explained
 
 ```caddy
-# Core Auth Snippets
+# 1. Error Handler - redirects 401s to sign-in, shows 503 for other errors
+import auth_error_handler
 
-(auth_error_handler) {
-	handle_errors {
-		@unauthenticated expression `{http.error.status_code} == 401`
-		redir @unauthenticated https://{oauth_proxy_host}/oauth2/sign_in?rd=https://{host}{uri} 302
-		respond "Service is currently unavailable. Please try again later." 503
-	}
+# 2. Cookie Check - redirects if no _oauth2_proxy cookie present
+import auth_cookie_check
+
+# 3. Forward Auth - validates session, copies group headers from OAuth2 Proxy
+import auth_forward
+
+# 4. Group Check - creates @allowed matcher if user is in specified group
+import auth_group_check users
+
+# 5. Handle allowed users - proxy to upstream service
+handle @allowed {
+    reverse_proxy your-service:80
 }
 
-(auth_cookie_check) {
-	@noauth not header Cookie *_oauth2_proxy=*
-	redir @noauth https://{oauth_proxy_host}/oauth2/sign_in?rd=https://{host}{uri} 302
-}
+# 6. Deny Response - shows 403 with message if not in required group
+import auth_deny_response users
+```
 
-(auth_forward) {
-	forward_auth {oauth_proxy_host:port} {
-		uri /oauth2/auth
-		copy_headers X-Auth-Request-Groups
-		header_up X-Auth-Request-Redirect https://{host}{uri}
-	}
-}
+### Adding a New Protected Service
 
-(auth_group_check) {
-	@no_groups not header X-Auth-Request-Groups *
-	respond @no_groups "Access denied: No group membership found." 403
-	@allowed header_regexp X-Auth-Request-Groups (?i)\b{args[0]}\b
-}
+1. Add the service to `docker-compose.yml`:
+```yaml
+services:
+  my-service:
+    image: my-image:latest
+    networks:
+      - auth_network
+    expose:
+      - "8080"
+```
 
-(auth_deny_response) {
-	respond "Access denied: You must be in the '{args[0]}' group." 403
-}
-
-(simple_error_handler) {
-	handle_errors {
-		respond "Something went wrong." 500
-	}
-}
-
-# OAuth2 Proxy Itself (Unauthenticated, as it's the auth entrypoint)
-{oauth_proxy_domain} {
-	reverse_proxy {oauth_proxy_internal_url}  # e.g., http://localhost:4180
-	import simple_error_handler
-}
-
-# Example: Protected Site for "infra" Group
-infra-example.{your_domain} {
-	import auth_error_handler
-	import auth_cookie_check
-	import auth_forward
-	import auth_group_check infra
-	handle @allowed {
-		reverse_proxy {protected_service_url}  # e.g., https://internal-service:8006
-	}
-	import auth_deny_response infra
-	import simple_error_handler
-}
-
-# Example: Protected Site for "all_team" Group
-team-example.{your_domain} {
-	import auth_error_handler
-	import auth_cookie_check
-	import auth_forward
-	import auth_group_check all_team
-	handle @allowed {
-		reverse_proxy {protected_service_url}  # e.g., http://internal-service:9182
-	}
-	import auth_deny_response all_team
-	import simple_error_handler
-}
-
-# Example: Protected Site with Custom Path Handling (e.g., Public FAQ with Auth Fallback)
-special-example.{your_domain} {
-	import auth_error_handler
-	route {
-		@public_path path /public/api/path  # Adjust to your public paths
-		handle @public_path {
-			reverse_proxy {public_service_url}  # Allow unauth access to specific paths
-		}
-		import auth_cookie_check
-		import auth_forward
-		import auth_group_check restricted_group
-		handle @allowed {
-			reverse_proxy {protected_service_url}
-		}
-		import auth_deny_response restricted_group
-	}
-	import simple_error_handler
+2. Add a site block to `Caddyfile`:
+```caddy
+my-service.{$DOMAIN} {
+    import auth_error_handler
+    import auth_cookie_check
+    import auth_forward
+    import auth_group_check my_group
+    handle @allowed {
+        reverse_proxy my-service:8080
+    }
+    import auth_deny_response my_group
+    import simple_error_handler
 }
 ```
 
-Replace placeholders like `{oauth_proxy_host:port}`, `{your_domain}`, and `{protected_service_url}` with your values.
-
-## How It Works
-### Auth Flow Overview
-1. User requests a protected site.
-2. Caddy checks for OAuth2 cookie—if missing, redirect to sign-in.
-3. Forward auth subrequest to OAuth2 Proxy for validation and group headers.
-4. Verify groups with regex—if matched, proxy to upstream; else, deny with 403.
-5. Handle errors gracefully (e.g., 401 redirects back to sign-in).
-
-### Applying the Snippets: Example Breakdown
-For the `infra-example.{your_domain}` site:
-
-1. **Error Handling (`import auth_error_handler`)**: Catches 401s and redirects or shows 503.
-2. **Cookie Check (`import auth_cookie_check`)**: Redirects if no `*_oauth2_proxy=*` cookie.
-3. **Forward Auth (`import auth_forward`)**: Subrequest to OAuth2 Proxy's `/oauth2/auth`, copies groups.
-4. **Group Check (`import auth_group_check infra`)**: Defines `@allowed` if "infra" matches in headers.
-5. **Allowed Handle (`handle @allowed { reverse_proxy ... }`)**: Proxies if allowed.
-6. **Deny Response (`import auth_deny_response infra`)**: Custom 403 if denied.
-7. **Fallback Errors (`import simple_error_handler`)**: Generic 500 for other issues.
-
-Other sites follow similarly, with variations like custom routes in `special-example`.
-
-## Customization Tips
-- For self-signed upstream certs: Add `transport http { tls_insecure_skip_verify }` in reverse_proxy.
-- OAuth2 Proxy Config: Ensure `--pass-user-headers=true` and group claims mapping.
-- Testing: Use `caddy validate` and start small—test OAuth2 Proxy site first.
-
-## Common Pitfalls
-- Redirect loops: Match cookie domains (e.g., `.your_domain`).
-- Group headers missing: Verify OIDC claims and OAuth2 Proxy logs.
-- Regex issues: Test the `(?i)\b{group}\b` pattern for your group names.
+3. Create the group in your OIDC provider and assign users to it.
 
 ## Diagrams
+
 ### High-Level Authentication Flow
 ```mermaid
 flowchart TD
     A[User Requests Protected Site] --> B{Has Valid OAuth2 Cookie?}
     B -- No --> C[Redirect to OAuth2 Proxy Sign-In]
-    C --> D[User Authenticates with OIDC Provider e.g., Pocket ID]
+    C --> D[User Authenticates with OIDC Provider]
     D --> E[OAuth2 Proxy Sets Cookie & Groups Header]
     E --> F[Caddy Forwards Auth to OAuth2 Proxy]
     B -- Yes --> F
@@ -170,7 +194,7 @@ sequenceDiagram
     participant OAuth2Proxy as OAuth2 Proxy
     participant OIDC as OIDC Provider
     participant Service as Protected Service
-    
+
     User->>Caddy: GET /protected
     Caddy->>Caddy: Check Cookie
     alt No Cookie
@@ -181,8 +205,7 @@ sequenceDiagram
         OAuth2Proxy-->>User: Set Cookie, Redirect Back
         User->>Caddy: Retry GET /protected (with Cookie)
     end
-    Caddy->>OAuth2Proxy: forward_auth /oauth2/auth (with Headers)
-    OAuth2Proxy->>OAuth2Proxy: Validate Session/Groups
+    Caddy->>OAuth2Proxy: forward_auth /oauth2/auth
     OAuth2Proxy-->>Caddy: 200 OK + X-Auth-Request-Groups Header
     Caddy->>Caddy: Regex Check Groups
     alt Allowed
@@ -194,18 +217,46 @@ sequenceDiagram
     end
 ```
 
-### Group Check Logic
-```mermaid
-graph TD
-    A[Receive X-Auth-Request-Groups Header] --> B{Header Exists?}
-    B -- No --> C[Deny: No Groups Found 403]
-    B -- Yes --> D{Regex Matches Required Group? e.g., /\\bgroup_name\\b/i}
-    D -- Yes --> E[Allow: Proceed to Proxy]
-    D -- No --> F[Deny: Must Be in Group 403]
+## Customization Tips
+
+- **For self-signed upstream certs:** Add `transport http { tls_insecure_skip_verify }` in `reverse_proxy`
+- **OAuth2 Proxy Config:** The included `oauth2-proxy.cfg` is pre-configured for Pocket ID. Adjust for other providers.
+- **Testing:** Use `docker compose logs -f` to watch all services, or `docker compose logs caddy` for Caddy specifically.
+
+## Common Pitfalls
+
+| Problem | Solution |
+|---------|----------|
+| Redirect loops | Ensure cookie domain matches (`.yourdomain.com`) |
+| Group headers missing | Check OIDC claims config and OAuth2 Proxy logs |
+| Regex not matching | Test `(?i)\b{group}\b` pattern with your group names |
+| 502 Bad Gateway | Ensure services are on the same Docker network |
+| Cookies not set | Check `cookie_secure` matches your HTTPS setup |
+
+## Validating Configuration
+
+```bash
+# Validate Caddyfile syntax
+docker compose run --rm caddy caddy validate --config /etc/caddy/Caddyfile
+
+# Check OAuth2 Proxy config
+docker compose logs oauth2-proxy
+
+# Test authentication flow
+curl -I https://app.yourdomain.com
 ```
 
+## Prerequisites
+
+- Docker and Docker Compose
+- A domain with DNS configured (or use `/etc/hosts` for local testing)
+- Caddy v2.10+ (included in Docker image)
+- OAuth2 Proxy v7.6+ (included in Docker image)
+
 ## License
+
 MIT License - see [LICENSE](./LICENSE) for details.
 
 ## Contributing
+
 Pull requests welcome! If this helped, star the repo or share your adaptations.
