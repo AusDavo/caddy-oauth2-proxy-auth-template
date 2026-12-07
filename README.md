@@ -9,7 +9,7 @@ Built after trial-and-error because good examples were scarce. Fork, adapt, and 
 ### 1. Clone and Configure
 
 ```bash
-git clone https://github.com/yourusername/caddy-oauth2-proxy-auth-template.git
+git clone https://github.com/AusDavo/caddy-oauth2-proxy-auth-template.git
 cd caddy-oauth2-proxy-auth-template
 
 # Copy environment template
